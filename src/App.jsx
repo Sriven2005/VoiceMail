@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AudioLines, Bell, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Clock3, Command, Headphones, Inbox, Mail, Mic, MoreHorizontal, PenLine, Plus, Search, Send, Settings2, Sparkles, Star, Volume2, X } from 'lucide-react';
+import { emailPreview, emailsMatchingSenderContext, normalizeEmailText, relevantEmailsForCommand, searchTermsForCommand, senderEmailsForCommand } from './emailSearch.js';
 
 const initialEmails = [
   { id: 1, name: 'Maya Chen', email: 'maya.chen@northstar.design', subject: 'The design review is ready', preview: 'I pulled together the latest screens for the Atlas project. Would love your eyes on the onboarding flow before Thursday.', body: 'Hi Alex,\n\nI pulled together the latest screens for the Atlas project. Would love your eyes on the onboarding flow before Thursday. The prototype is updated with the new navigation and accessibility pass.\n\nCould you leave any notes in the Figma file by end of day Wednesday? Happy to walk you through it if that is easier.\n\nThanks,\nMaya', time: '9:41 AM', date: 'Today', color: 'lavender', initials: 'MC', unread: true, starred: true, category: 'Work' },
@@ -14,9 +15,9 @@ const initialEmails = [
 
 const starterMessages = [
   { role: 'assistant', text: 'Good morning, Alex. Your inbox is looking manageable. What can I help you with?', time: '9:42 AM', kind: 'welcome' },
-  { role: 'assistant', text: 'Try asking me to read your latest emails, find an interview invitation, or draft a reply.', time: '9:42 AM', kind: 'hint' },
+  { role: 'assistant', text: 'Try asking me to read your latest emails, find an interview invitation email, or draft a reply.', time: '9:42 AM', kind: 'hint' },
 ];
-const suggestions = ['Read my latest emails', 'Summarize unread', 'Find my interview invitation'];
+const suggestions = ['Read my latest emails', 'Summarize unread', 'Find my interview invitation email'];
 
 function App() {
   const [emails, setEmails] = useState(initialEmails);
@@ -33,6 +34,12 @@ function App() {
   const [speechSupported, setSpeechSupported] = useState(true);
   const [speaking, setSpeaking] = useState(false);
   const recRef = useRef(null);
+  const recognitionConstructorRef = useRef(null);
+  const recognitionSessionRef = useRef(0);
+  const recognitionStateRef = useRef('idle');
+  const speechGenerationRef = useRef(0);
+  const commandGenerationRef = useRef(0);
+  const commandTimerRef = useRef(null);
   const commandRunner = useRef(null);
   const chatEnd = useRef(null);
   const selected = emails.find(e => e.id === selectedId) || emails[0];
@@ -48,36 +55,48 @@ function App() {
 
   useEffect(() => { chatEnd.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages, processing]);
   useEffect(() => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    setSpeechSupported(Boolean(SpeechRecognition));
-    if (!SpeechRecognition) return;
-    const rec = new SpeechRecognition();
-    rec.lang = 'en-US'; rec.interimResults = true; rec.continuous = false;
-    rec.onresult = (event) => {
-      let interim = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const transcript = event.results[i][0].transcript;
-        if (event.results[i].isFinal) { setCommand(transcript); commandRunner.current?.(transcript); }
-        else interim += transcript;
-      }
-      if (interim) setCommand(interim);
-    };
-    rec.onerror = (event) => { setListening(false); if (event.error !== 'aborted') showToast(event.error === 'not-allowed' ? 'Microphone access is blocked. Allow it in your browser settings.' : 'I didn’t catch that. Try speaking again or type a command.'); };
-    rec.onend = () => setListening(false);
-    recRef.current = rec;
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    recognitionConstructorRef.current = Recognition || null;
+    setSpeechSupported(Boolean(Recognition));
     return () => {
-      rec.onresult = null;
-      try { rec.stop(); } catch { /* Recognition may not have started yet. */ }
+      recognitionSessionRef.current += 1;
+      recognitionStateRef.current = 'idle';
+      const rec = recRef.current;
+      recRef.current = null;
+      if (rec) {
+        rec.onresult = null; rec.onerror = null; rec.onend = null;
+        try { rec.abort(); } catch { /* Recognition may already have ended. */ }
+      }
+      commandGenerationRef.current += 1;
+      window.clearTimeout(commandTimerRef.current);
+      speechGenerationRef.current += 1;
+      try { window.speechSynthesis?.cancel(); } catch { /* Browser speech may already be unavailable. */ }
     };
   }, []);
 
   function showToast(text) { setToast(text); window.setTimeout(() => setToast(''), 3600); }
+  function cancelAssistantSpeech() {
+    speechGenerationRef.current += 1;
+    try { window.speechSynthesis?.cancel(); } catch { /* Speech synthesis may be unavailable. */ }
+    setSpeaking(false);
+  }
+  function cancelPendingCommand() {
+    commandGenerationRef.current += 1;
+    window.clearTimeout(commandTimerRef.current);
+    commandTimerRef.current = null;
+    setProcessing(false);
+  }
   function say(text) {
-    if (!('speechSynthesis' in window)) return;
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = 1.03; utterance.onstart = () => setSpeaking(true); utterance.onend = () => setSpeaking(false); utterance.onerror = () => setSpeaking(false);
-    window.speechSynthesis.speak(utterance);
+    if (!('speechSynthesis' in window) || typeof window.SpeechSynthesisUtterance !== 'function' || recognitionStateRef.current !== 'idle') return;
+    const generation = ++speechGenerationRef.current;
+    try { window.speechSynthesis.cancel(); } catch { /* Clear any previous utterance where supported. */ }
+    const utterance = new window.SpeechSynthesisUtterance(text);
+    utterance.rate = 1.03;
+    utterance.onstart = () => { if (generation === speechGenerationRef.current) setSpeaking(true); };
+    utterance.onend = () => { if (generation === speechGenerationRef.current) setSpeaking(false); };
+    utterance.onerror = () => { if (generation === speechGenerationRef.current) setSpeaking(false); };
+    try { window.speechSynthesis.speak(utterance); }
+    catch { if (generation === speechGenerationRef.current) setSpeaking(false); }
   }
   function addAssistant(text, opts = {}) {
     setMessages(m => [...m, { role: 'assistant', text, time: new Intl.DateTimeFormat('en', { hour: 'numeric', minute: '2-digit' }).format(new Date()), ...opts }]);
@@ -91,58 +110,182 @@ function App() {
   function runCommand(raw) {
     const text = (raw || '').trim();
     if (!text) { showToast('Type a command or tap the microphone to speak.'); return; }
+    cancelPendingCommand();
+    const generation = commandGenerationRef.current;
     setCommand(''); addUser(text); setProcessing(true);
-    window.setTimeout(() => {
-      const t = text.toLowerCase().replace(/[.!?]+$/g, '').trim();
-      if (/^(hi|hello|hey)(\s|$)/.test(t)) { addAssistant('Hi there! I can read, search, summarize, and help draft emails.'); }
-      else if (/(summari[sz]e|what.*unread|unread.*(about|summary))/.test(t)) {
-        const unread = emails.filter(e => e.unread);
-        if (!unread.length) addAssistant('You’re all caught up — there are no unread emails.');
-        else {
-          const summary = unread.map(e => `${e.name}: ${e.subject}`).join('; ');
-          addAssistant(`You have ${unread.length} unread emails. ${summary}. The most time-sensitive is Jordan’s interview invitation asking about next Friday.`);
+    commandTimerRef.current = window.setTimeout(() => {
+      if (generation !== commandGenerationRef.current) return;
+      commandTimerRef.current = null;
+      const t = normalizeEmailText(text);
+      const senderMatches = senderEmailsForCommand(text, emails);
+      const scopedSenderMatches = emailsMatchingSenderContext(text, senderMatches);
+      const summarizeIntent = /\b(summarize|summarise|summary)\b/.test(t);
+      const readIntent = /\b(read|open)\b/.test(t);
+      const findIntent = /\b(find|search|look for|show)\b/.test(t);
+      const whatWasSentIntent = /\bwhat\b.*\b(send|sent)\b/.test(t);
+      const unreadIntent = /\bunread\b/.test(t);
+      const latestIntent = /\b(latest|recent|newest|last)\b/.test(t);
+
+      const describeMatches = (matches, label = 'matching') => {
+        if (!matches.length) return;
+        chooseEmail(matches[0]);
+        const visible = matches.slice(0, 3).map(email => `“${email.subject}” — ${emailPreview(email).replace(/[.!?…]+$/g, '')}`).join('; ');
+        const additional = matches.length > 3 ? ` There are ${matches.length - 3} more; the newest match is open.` : '';
+        const sender = new Set(matches.map(email => email.name)).size === 1 ? ` from ${matches[0].name}` : '';
+        const description = label === 'email' ? 'email' : `${label} email`;
+        addAssistant(`I found ${matches.length} ${description}${matches.length === 1 ? '' : 's'}${sender}. ${visible}.${additional}`);
+      };
+
+      if (/^(hi|hello|hey)(\s|$)/.test(t)) {
+        addAssistant('Hi there! I can read, search, summarize, and help draft emails.');
+      } else if (summarizeIntent && senderMatches.length) {
+        const matches = unreadIntent ? scopedSenderMatches.filter(email => email.unread) : scopedSenderMatches;
+        if (!matches.length && unreadIntent) addAssistant(`I found ${senderMatches.length} email${senderMatches.length === 1 ? '' : 's'} from ${senderMatches[0].name}, but none match those details and are unread.`);
+        else if (!matches.length) addAssistant(`I found messages from ${senderMatches[0].name}, but none match that subject or topic.`);
+        else describeMatches(matches, unreadIntent ? 'unread' : 'matching');
+      } else if ((readIntent || whatWasSentIntent) && senderMatches.length) {
+        const latest = scopedSenderMatches[0];
+        if (!latest) {
+          addAssistant(`I found messages from ${senderMatches[0].name}, but none match that subject or topic.`);
+          setProcessing(false);
+          return;
         }
-      }
-      else if (/(latest|recent|newest).*(email|mail)|(email|mail).*(latest|recent|newest)|read.*(my )?(emails|mail)/.test(t)) {
-        const latest = [...emails].sort((a,b) => a.id - b.id).slice(0, 3);
+        chooseEmail(latest);
+        if (readIntent && latestIntent) {
+          addAssistant(`Here is ${latest.name}’s latest email, “${latest.subject}”. ${latest.body || latest.preview}`);
+        } else {
+          describeMatches(scopedSenderMatches, 'email');
+        }
+      } else if (summarizeIntent && unreadIntent) {
+        const unread = emails.filter(email => email.unread);
+        if (!unread.length) addAssistant('You’re all caught up — there are no unread emails.');
+        else addAssistant(`You have ${unread.length} unread emails. ${unread.map(email => `${email.name}: ${email.subject}`).join('; ')}.`);
+      } else if (summarizeIntent) {
+        const matches = relevantEmailsForCommand(text, emails);
+        if (matches.length) describeMatches(matches, 'matching');
+        else addAssistant('I couldn’t find an email that matches those details. Try a sender name, email address, or subject phrase.');
+      } else if (readIntent && latestIntent && !searchTermsForCommand(text).length) {
+        const latest = emails.slice(0, 3);
         if (latest[0]) chooseEmail(latest[0]);
-        const readout = latest.slice(0, 2).map((e, i) => `Email ${i + 1}, from ${e.name}. Subject: ${e.subject}. ${e.body}`).join(' Next email. ');
+        const readout = latest.slice(0, 2).map((email, index) => `Email ${index + 1}, from ${email.name}. Subject: ${email.subject}. ${email.body || email.preview}`).join(' Next email. ');
         addAssistant(`Here are your two latest emails. ${readout} I’ve opened the newest one for you.`);
-      }
-      else if (/(find|search|look for|show).*(email|mail|message)|where.*email/.test(t)) {
-        let terms = t.replace(/^(please\s+)?(find|search|look for|show me|show)\s+/, '').replace(/(email|emails|mail|messages|message|from|the|my|an|a|about|invitation|invite|sent|by)/g, ' ').replace(/\s+/g, ' ').trim();
-        let matches = emails.filter(e => `${e.name} ${e.email} ${e.subject} ${e.preview} ${e.category}`.toLowerCase().includes(terms));
-        if (!matches.length && /professor|prof/.test(t)) matches = emails.filter(e => /prof|professor/i.test(e.name));
-        if (!matches.length && /interview/.test(t)) matches = emails.filter(e => /interview|invitation/i.test(`${e.subject} ${e.preview}`));
-        if (!matches.length && /professor|prof/.test(t)) matches = emails.filter(e => e.category === 'School');
-        if (matches.length) { chooseEmail(matches[0]); setQuery(''); addAssistant(`I found ${matches.length === 1 ? 'an email' : `${matches.length} emails`} matching that. ${matches[0].name} sent “${matches[0].subject}” ${matches[0].time}. I’ve opened it for you.`); }
-        else addAssistant(`I couldn’t find an email matching “${text}”. Try a sender name or a topic like “interview”.`);
-      }
-      else if (/(draft|write|compose|send).*(email|message)|email.*(request|asking|ask).*(extension|more time)/.test(t)) {
+      } else if (findIntent || readIntent || whatWasSentIntent) {
+        let matches = senderMatches.length ? scopedSenderMatches : relevantEmailsForCommand(text, emails);
+        if (!matches.length && /\b(professor|prof)\b/.test(t)) matches = emails.filter(email => /\b(prof|professor)\b/i.test(email.name) || email.category === 'School');
+        if (matches.length) {
+          if (readIntent) {
+            const email = matches[0];
+            chooseEmail(email);
+            addAssistant(`Here is the email from ${email.name}, “${email.subject}”. ${email.body || email.preview}`);
+          } else describeMatches(matches, 'matching');
+        } else addAssistant(`I couldn’t find an email matching “${text}”. Try a sender name or a subject phrase.`);
+      } else if (/(draft|write|compose|send).*(email|message)|email.*(request|asking|ask).*(extension|more time)/.test(t)) {
         const isExtension = /extension|more time|deadline/.test(t);
         const to = /professor|prof|teacher|instructor/.test(t) ? 'Prof. Elena Rivera <erivera@westbridge.edu>' : '';
         const subject = isExtension ? 'Request for an extension' : '';
         const body = isExtension ? 'Dear Professor Rivera,\n\nI’m writing to ask if it would be possible to receive a short extension on the upcoming deadline. I want to make sure I can give the work the attention it deserves.\n\nWould an extension be possible? I’m happy to discuss a revised date that works for you.\n\nThank you for your understanding,\nAlex' : '';
         startDraft({ to, subject, body });
         addAssistant(isExtension ? 'I started an extension request addressed to Professor Rivera. You can edit the recipient, subject, and message in the draft panel.' : 'I opened a new email draft for you. Tell me who it’s for and what you’d like to say, or write directly in the draft panel.');
-      }
-      else if (/(reply|respond).*(say|with|that|i am|i'm|available)|available.*friday/.test(t)) {
-        const ctx = emails.find(e => e.id === selectedId) || emails.find(e => /interview/i.test(e.subject));
+      } else if (/(reply|respond).*(say|with|that|i am|i'm|available)|available.*friday/.test(t)) {
+        const ctx = emails.find(email => email.id === selectedId) || emails[0];
         const friday = /friday/.test(t) ? 'Friday' : 'the requested time';
         const body = `Hi ${ctx?.name.split(' ')[0] || 'there'},\n\nThanks for reaching out. I’m available on ${friday}. Please let me know what time works best for your team.\n\nBest,\nAlex`;
         startDraft({ to: ctx ? `${ctx.name} <${ctx.email}>` : '', subject: ctx ? `Re: ${ctx.subject}` : 'Re: ', body, mode: 'reply', sourceId: ctx?.id });
         addAssistant(`I drafted a reply to ${ctx?.name || 'your selected contact'} saying you’re available on ${friday}. Review and edit it in the draft panel.`);
-      }
-      else if (/help|what can you do/.test(t)) addAssistant('I can read your latest emails, summarize unread mail, search by sender or topic, and draft new emails or replies. Try “Find my interview invitation”.');
-      else addAssistant(`I’m not sure what you’d like me to do with “${text}”. Try “Read my latest emails”, “Summarize my unread emails”, or “Draft an email requesting an extension”.`);
+      } else if (/help|what can you do/.test(t)) {
+        addAssistant('I can read your latest emails, summarize unread mail, search by sender or topic, and draft new emails or replies. Try “Find my interview email”.');
+      } else addAssistant(`I’m not sure what you’d like me to do with “${text}”. Try “Read my latest emails”, “Summarize my unread emails”, or “Draft an email requesting an extension”.`);
       setProcessing(false);
     }, 620);
   }
   commandRunner.current = runCommand;
+  function stopRecognition() {
+    const rec = recRef.current;
+    if (!rec) { recognitionStateRef.current = 'idle'; setListening(false); return; }
+    if (recognitionStateRef.current === 'stopping') return;
+    recognitionStateRef.current = 'stopping';
+    setListening(false);
+    try { rec.stop(); }
+    catch { try { rec.abort(); } catch { /* The recognition session already ended. */ } }
+  }
   function toggleListening() {
-    if (!speechSupported || !recRef.current) { showToast('Speech recognition isn’t supported in this browser. You can type a command instead.'); return; }
-    if (listening) { recRef.current.stop(); setListening(false); return; }
-    try { setCommand(''); recRef.current.start(); setListening(true); } catch { showToast('The microphone is busy. Please try again in a moment.'); }
+    if (recognitionStateRef.current === 'listening' || recognitionStateRef.current === 'starting') {
+      stopRecognition();
+      return;
+    }
+    if (recognitionStateRef.current === 'stopping') return;
+
+    // Cancel speech and any not-yet-delivered assistant response before starting the mic.
+    cancelAssistantSpeech();
+    cancelPendingCommand();
+    const Recognition = recognitionConstructorRef.current;
+    if (!Recognition) {
+      setListening(false);
+      showToast('Speech recognition isn’t supported in this browser. You can type a command instead.');
+      return;
+    }
+
+    const rec = new Recognition();
+    const session = ++recognitionSessionRef.current;
+    const isCurrentSession = () => session === recognitionSessionRef.current && recRef.current === rec;
+    let submitted = false;
+    rec.lang = 'en-US'; rec.interimResults = true; rec.continuous = false;
+    rec.onstart = () => {
+      if (!isCurrentSession()) return;
+      if (recognitionStateRef.current === 'starting') {
+        recognitionStateRef.current = 'listening';
+        setListening(true);
+      } else if (recognitionStateRef.current === 'stopping') {
+        try { rec.stop(); } catch { /* It may have stopped before onstart arrived. */ }
+      }
+    };
+    rec.onresult = (event) => {
+      if (!isCurrentSession() || submitted) return;
+      const finalParts = [];
+      const interimParts = [];
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const transcript = event.results[i][0]?.transcript || '';
+        if (event.results[i].isFinal) finalParts.push(transcript);
+        else interimParts.push(transcript);
+      }
+      const finalTranscript = finalParts.join(' ').trim();
+      if (finalTranscript) {
+        submitted = true;
+        setCommand('');
+        commandRunner.current?.(finalTranscript);
+        try { rec.stop(); } catch { /* Recognition may already be ending. */ }
+      } else if (interimParts.length) setCommand(interimParts.join(' ').trim());
+    };
+    rec.onerror = (event) => {
+      if (!isCurrentSession()) return;
+      recognitionStateRef.current = 'idle';
+      recRef.current = null;
+      setListening(false);
+      if (event.error !== 'aborted') showToast(event.error === 'not-allowed' ? 'Microphone access is blocked. Allow it in your browser settings.' : 'I didn’t catch that. Try speaking again or type a command.');
+      rec.onresult = null; rec.onend = null;
+      try { rec.abort(); } catch { /* The failed recognition session is already closed. */ }
+    };
+    rec.onend = () => {
+      if (!isCurrentSession()) return;
+      recognitionStateRef.current = 'idle';
+      recRef.current = null;
+      setListening(false);
+      rec.onresult = null; rec.onerror = null; rec.onend = null;
+    };
+    recRef.current = rec;
+    recognitionStateRef.current = 'starting';
+    setCommand('');
+    setListening(false);
+    try { rec.start(); }
+    catch {
+      if (isCurrentSession()) {
+        recRef.current = null;
+        recognitionStateRef.current = 'idle';
+      }
+      setListening(false);
+      showToast('The microphone could not start. Check browser permission and try again.');
+      rec.onresult = null; rec.onerror = null; rec.onend = null;
+    }
   }
   function sendDraft() {
     if (!draft) return;

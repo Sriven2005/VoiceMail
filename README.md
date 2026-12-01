@@ -11,6 +11,14 @@ npm run dev
 
 Open the local URL printed by Vite. For a production build, run `npm run build`; use `npm run preview` to preview that build.
 
+## Run tests
+
+Run the sender matching and email search regression tests with:
+
+```bash
+npm test
+```
+
 ## What works
 
 - Mock inbox with eight realistic messages, unread and starred filters, categories, inbox search, and an email reader.
